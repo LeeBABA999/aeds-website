@@ -1,0 +1,238 @@
+---
+title: "Would I Trust a Stock Picker That More Than Doubled $100?"
+subtitle: "A classroom stock game and a second look at 37 rounds of stock picking"
+author: "Michael Li"
+date: 2026-11-15
+categories: [Stock Returns, Machine Learning]
+format:
+  html:
+    code-fold: true
+    code-summary: "Show R code"
+execute:
+  echo: true
+  warning: false
+  message: false
+  freeze: false
+---
+
+```{r}
+#| label: inputs
+#| include: false
+post_dir <- dirname(normalizePath(knitr::current_input(dir = TRUE)))
+needed <- c("data.table", "ggplot2", "xgboost", "readxl", "TTR")
+missing <- needed[!vapply(needed, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing)) {
+  user_lib <- path.expand(strsplit(Sys.getenv("R_LIBS_USER"), .Platform$path.sep,
+                                   fixed = TRUE)[[1]][1])
+  dir.create(user_lib, recursive = TRUE, showWarnings = FALSE)
+  .libPaths(c(user_lib, .libPaths()))
+  install.packages(missing, lib = user_lib, repos = "https://cloud.r-project.org")
+}
+library(data.table)
+library(ggplot2)
+library(xgboost)
+library(readxl)
+setDTthreads(1)
+
+snapshot <- "ff987ed36c83bf17f9644aa0e65304515e37c788"
+data_url <- paste0("https://raw.githubusercontent.com/Changlin-DU/Stock_Returns/",
+                   snapshot, "/data/raw/")
+get_input <- function(name, local_name = name) {
+  paths <- c(file.path(post_dir, name), file.path(path.expand("~/Downloads"), local_name))
+  existing <- paths[file.exists(paths)]
+  if (length(existing)) return(existing[1])
+  tmp <- tempfile(fileext = paste0(".", tools::file_ext(name)))
+  download.file(paste0(data_url, name), tmp, mode = "wb", quiet = TRUE)
+  tmp
+}
+game <- read_excel(get_input("Full_Results.xlsx", "Full_Results copy.xlsx"))
+suffix <- "_prices_2022-01-01_to_2026-11-12.rds"
+stock <- as.data.table(readRDS(get_input(paste0("stock", suffix))))
+spy <- as.data.table(readRDS(get_input(paste0("spy", suffix))))
+stopifnot(nrow(game) == 45, !anyNA(game), uniqueN(stock$symbol) == 95,
+          !anyDuplicated(stock[, .(symbol, date)]))
+dollars <- function(x) paste0("$", formatC(x, digits = 0, format = "f", big.mark = ","))
+pct <- function(x) sprintf("%.1f%%", 100 * x)
+theme_set(theme_minimal(base_size = 12))
+```
+
+Hello everyone, welcome back! A stock picker turned $100 into $234 in my backtest. Would I have earned more after trading costs by letting the model pick ten stocks or by buying all 95? Two rounds made me look twice at the answer.
+
+## What happened in class?
+
+Each team in our class started two $100,000 portfolios on the same day. We picked one by intuition and could consult stock indicators for the other. A dot above the diagonal means the second account finished ahead.
+
+```{r}
+#| label: fig-game
+#| fig-cap: "Each dot is one team's two ending balances, in thousands of dollars."
+#| fig-width: 6
+#| fig-height: 4
+limits <- range(unlist(game)) / 1000
+ggplot(game, aes(portfolio1 / 1000, portfolio2 / 1000)) +
+  geom_abline(slope = 1, intercept = 0, color = "grey50", linetype = 2) +
+  geom_point(color = "#176B70", size = 2.4, alpha = 0.8) +
+  coord_equal(xlim = limits, ylim = limits) +
+  labs(x = "Intuition portfolio ($1,000s)", y = "Indicator portfolio ($1,000s)")
+```
+
+I counted `r sum(game$portfolio2 > game$portfolio1)` dots above the line out of `r nrow(game)`. The indicator portfolios finished `r dollars(mean(game$portfolio2 - game$portfolio1))` higher on average. But everyone bought on August 18, 2026, and held through November 12. If several teams liked the same stock, one good earnings report could lift several dots. That's why I wanted to try a rule that had to pick ten stocks on a whole series of buying dates.
+
+## Which ten would I buy?
+
+The classroom model used gradient boosting to predict each stock's return. It started with a small decision tree, then added trees to correct the earlier forecasts' errors. Its inputs included prices, volume, past returns, volatility and the market return. Two stocks can look similar on all those measures today. An unexpected earnings announcement tomorrow can still send them in different directions.
+
+Suppose a stock gains 3% while the average stock gains 5%. I'd have made money and still trailed the group by two percentage points. That's the difference I asked my model to predict. I ranked stocks each day on last week's return, the price trend before that week, recent volatility and trading volume relative to each stock's own 20-day average. I used 150 trees of depth two. The class model used 300 of depth five. For the forecast comparison, I added the historical average return back to my model's predictions.
+
+```{r}
+#| label: fit-models
+setorder(stock, symbol, date)
+setorder(spy, date)
+spy[, spy_ret := adjusted / shift(adjusted) - 1]
+stock[spy, on = "date", spy_ret := i.spy_ret]
+stock[, daily := adjusted / shift(adjusted) - 1, by = symbol]
+stock[, c("lag5", "lag21", "lag63", "lag126") :=
+        lapply(c(5, 21, 63, 126), function(k) shift(adjusted, k) / shift(adjusted) - 1),
+      by = symbol]
+stock[, vol := TTR::runSD(shift(daily), 22), by = symbol]
+stock[, excess := daily - spy_ret]
+stock[, `:=`(recent = adjusted / shift(adjusted, 5) - 1,
+             prior = shift(adjusted, 5) / shift(adjusted, 63) - 1,
+             activity = volume / frollmean(as.double(volume), 20),
+             entry = shift(date, 1, type = "lead"),
+             exit = shift(date, 20, type = "lead"),
+             y = shift(adjusted, 20, type = "lead") / shift(adjusted, 1, type = "lead") - 1),
+      by = symbol]
+original <- c("open", "high", "low", "close", "volume", "adjusted", "daily",
+              "spy_ret", "lag21", "lag63", "lag126", "vol", "lag5", "excess")
+signals <- c("recent", "prior", "vol", "activity")
+rank_cols <- paste0(signals, "_rank")
+panel <- na.omit(stock, cols = c(original, signals, "y"))
+stopifnot(all(panel[, .N, by = date]$N == 95))
+panel[, (rank_cols) := lapply(.SD, function(x) frank(x) / .N),
+      by = date, .SDcols = signals]
+
+cutoff <- as.Date("2024-01-01")
+train <- panel[exit < cutoff]
+days <- sort(unique(panel[date >= cutoff, date]))
+test <- copy(panel[date %in% days[seq(1, length(days), by = 19)]])
+setorder(train, date, symbol)
+setorder(test, date, symbol)
+train[, relative_y := y - mean(y), by = date]
+past_mean <- mean(train$y)
+
+forecast <- function(cols, label, depth, rate, rounds) {
+  x <- as.matrix(train[, ..cols])
+  new_x <- as.matrix(test[, ..cols])
+  model <- xgb.train(
+    params = list(objective = "reg:squarederror", max_depth = depth,
+                  eta = rate, min_child_weight = 10, gamma = 0,
+                  tree_method = "hist", nthread = 1, seed = 19),
+    data = xgb.DMatrix(x, label = train[[label]]), nrounds = rounds,
+    verbose = 0
+  )
+  predict(model, xgb.DMatrix(new_x))
+}
+test[, Class := forecast(original, "y", 5, 0.05, 300)]
+test[, Revised := past_mean + forecast(rank_cols, "relative_y", 2, 0.03, 150)]
+test[, Mean := past_mean]
+```
+
+The class script picked stocks monthly. I refit the classroom model with its original predictors and settings, then gave it and my revised model the same trading rule. Each ranked the stocks at the close, bought its top ten in equal amounts at the next close and held them until the twentieth close after the signal. The last training signal was November 30, 2023. Its return was known by December 29. The out-of-sample test began in January 2024. I kept both models fixed for `r uniqueN(test$date)` non-overlapping rounds of 19 trading intervals each. [Classroom script](https://github.com/Changlin-DU/Stock_Returns/blob/ff987ed36c83bf17f9644aa0e65304515e37c788/code/original/original_xgboost.R) · [Archived Yahoo Finance data](https://github.com/Changlin-DU/Stock_Returns/tree/ff987ed36c83bf17f9644aa0e65304515e37c788/data/raw)
+
+## Could it pick the winners?
+
+```{r}
+#| label: prediction-results
+long <- melt(test, id.vars = c("date", "symbol", "y"),
+             measure.vars = c("Class", "Revised", "Mean"),
+             variable.name = "Model", value.name = "prediction")
+monthly <- long[, .(mse = mean((prediction - y)^2),
+                    rank_cor = if (uniqueN(prediction) > 1)
+                      cor(prediction, y, method = "spearman") else NA_real_),
+                by = .(Model, date)]
+metrics <- monthly[, .(RMSE = 100 * sqrt(mean(mse)), Rank = mean(rank_cor)), by = Model]
+long[Model != "Mean", group := 6L - ceiling(5 * frank(-prediction, ties.method = "first") / .N),
+     by = .(Model, date)]
+buckets <- long[!is.na(group), .(realized = mean(y)), by = .(Model, group)]
+table_out <- data.frame(
+  Forecast = c("Class model", "Revised model", "Historical mean"),
+  `RMSE (percentage points)` = sprintf("%.3f", metrics$RMSE),
+  `Mean rank correlation` = ifelse(is.na(metrics$Rank), "All stocks tied",
+                                   sprintf("%.3f", metrics$Rank)),
+  check.names = FALSE
+)
+knitr::kable(table_out)
+```
+
+Root mean squared error gives big misses extra weight. Mine fell from `r sprintf("%.3f", metrics[Model == "Class", RMSE])` to `r sprintf("%.3f", metrics[Model == "Revised", RMSE])` percentage points. Giving every stock the same forecast, the average return from training, scored `r sprintf("%.3f", metrics[Model == "Mean", RMSE])`. My revision barely beat that simple guess. Its average rank correlation also slipped from `r sprintf("%.3f", metrics[Model == "Class", Rank])` to `r sprintf("%.3f", metrics[Model == "Revised", Rank])`. Both scores were close to zero. Across the whole list, a higher forecast told me little about which stock would finish ahead.
+
+```{r}
+#| label: fig-ranks
+#| fig-cap: "Each group has 19 stocks per round. The dashed line is the realized average across all 95."
+#| fig-width: 7
+#| fig-height: 3.7
+colors <- c(Class = "#8B4D23", Revised = "#176B70", "Equal weight" = "#525866")
+ggplot(buckets, aes(group, 100 * realized, color = Model, group = Model)) +
+  geom_hline(yintercept = 100 * mean(test$y), linetype = 2, color = "grey55") +
+  geom_line() + geom_point(size = 2.6) +
+  scale_color_manual(values = colors) +
+  scale_x_continuous(breaks = 1:5, labels = c("Lowest", "2", "3", "4", "Highest")) +
+  labs(x = "Group by predicted return", y = "Average realized return (%)", color = NULL)
+```
+
+Look at the rightmost points. The 19 stocks my model ranked highest earned `r pct(buckets[Model == "Revised" & group == 5, realized])` per round on average. The class model's top 19 earned `r pct(buckets[Model == "Class" & group == 5, realized])`. The teal line even dips from group three to four. Think about two stocks ranked 60th and 61st. Swapping them can change the rank score, but my account holds neither. Getting one big winner into the top ten, on the other hand, can change how much money I take home.
+
+## What happened to $100?
+
+```{r}
+#| label: fig-wealth
+#| fig-cap: "Value of an initial $100 at each holding-period end. All three portfolios pay the same fee per dollar traded."
+#| fig-width: 7
+#| fig-height: 4
+calendar <- unique(test[, .(date, entry, exit)])
+stopifnot(all(head(calendar$exit, -1) == tail(calendar$entry, -1)))
+nstock <- uniqueN(test$symbol)
+as_panel <- function(x) matrix(x, nrow = nstock)
+returns <- as_panel(test$y)
+invest <- function(name, scores, n_hold) {
+  before <- numeric(nstock)
+  net <- numeric(ncol(returns))
+  for (j in seq_along(net)) {
+    pick <- head(order(scores[, j], decreasing = TRUE), n_hold)
+    w <- numeric(nstock)
+    w[pick] <- 1 / n_hold
+    fee <- 0.001 * sum(abs(w - before))
+    gross <- 1 + sum(w * returns[, j])
+    net[j] <- (1 - fee) * gross - 1
+    before <- w * (1 + returns[, j]) / gross
+  }
+  data.table(strategy = name, date = c(calendar$entry[1], calendar$exit),
+             net = c(NA_real_, net), wealth = 100 * cumprod(c(1, 1 + net)))
+}
+paths <- rbindlist(list(invest("Class", as_panel(test$Class), 10),
+                        invest("Revised", as_panel(test$Revised), 10),
+                        invest("Equal weight", as_panel(test$Mean), nstock)))
+final <- setNames(paths[, last(wealth), by = strategy]$V1, unique(paths$strategy))
+wins <- sum(paths[strategy == "Revised", net] > paths[strategy == "Equal weight", net],
+            na.rm = TRUE)
+broad <- paths[strategy == "Equal weight" & !is.na(net), net]
+revised <- paths[strategy == "Revised" & !is.na(net), net]
+best_two <- head(order((1 + revised) / (1 + broad), decreasing = TRUE), 2)
+sensitivity <- revised
+sensitivity[best_two] <- broad[best_two]
+what_if <- 100 * prod(1 + sensitivity)
+ggplot(paths, aes(date, wealth, color = strategy)) +
+  geom_line(linewidth = 0.9) +
+  scale_color_manual(values = colors) +
+  labs(x = NULL, y = "Value of $100", color = NULL) +
+  theme(legend.position = "bottom")
+```
+
+Each model bought its top ten. The benchmark split its money equally among all 95 at each rebalance. I charged each account ten cents per $100 bought or sold, including the first purchase. The teal line took a rougher ride. Measured at the end of each round, my account's steepest drop from an earlier high was `r pct(-min(paths[strategy == "Revised", wealth / cummax(wealth) - 1]))`. The worst drop for owning all 95 was `r pct(-min(paths[strategy == "Equal weight", wealth / cummax(wealth) - 1]))`. By October 2026, my model's $100 had grown to `r dollars(final["Revised"])`, against `r dollars(final["Class"])` for the classroom model and `r dollars(final["Equal weight"])` for owning all 95, before final liquidation. My picks won `r wins` of `r nrow(calendar)` rounds. How much of that lead came from my two best rounds?
+
+## Takeaway
+
+I sorted the rounds by how much a dollar in my account grew relative to a dollar in the benchmark. My two biggest wins ended in `r paste(format(sort(calendar$exit[best_two]), "%B %Y"), collapse = " and ")`. In the bigger of those wins, the ten picks earned `r pct(revised[best_two[1]])` after costs while owning all 95 earned `r pct(broad[best_two[1]])`. What if my picks had simply kept pace in those two rounds? I left every other net return alone. My $100 grew to `r dollars(what_if)`. Owning all 95 finished at `r dollars(final["Equal weight"])`.
+
+I picked those dates with hindsight. Still, just matching the benchmark twice would have erased the entire lead. The archive covers stocks with complete histories and includes later price adjustments. Before I'd trust this rule with another $100, I'd want to write down its next ten picks using the stocks and prices available that day, then see how they do.
+
