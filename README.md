@@ -1,8 +1,30 @@
 # Blog Post 9: Would I Trust a Stock Picker That More Than Doubled $100?
 
-Across 37 test rounds, I compare the classroom gradient boosting model, a revised stock picker, and a simple benchmark. The post looks at both forecast accuracy and what happened to a $100 portfolio.
+Can a model rank stocks well enough to beat buying all 95? This post starts with 45 teams in a classroom investing game, then tests two stock pickers over 37 rounds. Each model buys its ten highest-ranked stocks. I track how accurately it forecasts returns and how much of an initial $100 survives trading costs.
 
-[Read Post 9](https://leebaba999.github.io/aeds-website/blog/posts/post9/) · [Quarto source](blog/posts/post9/index.qmd) · [Replication README](blog/posts/post9/README.md)
+[Read the article](https://leebaba999.github.io/aeds-website/blog/posts/post9/) · [Quarto source](blog/posts/post9/index.qmd) · [Detailed replication guide](blog/posts/post9/README.md)
+
+## Reproduce
+
+Open the website project in RStudio. The analysis runs in R and was tested with R 4.4.2 and `xgboost` 3.2.1.1. To set up a fresh R library, run this once in the R Console.
+
+```r
+install.packages(c("knitr", "rmarkdown", "data.table", "ggplot2", "readxl", "TTR", "xgboost"))
+```
+
+Open `blog/posts/post9/index.qmd` and click **Render**, or run the following in a Terminal from the repository root.
+
+```sh
+quarto render blog/posts/post9/index.qmd
+```
+
+The document reads the class workbook and two price files. On a fresh checkout it downloads the pinned copies for the render. The HTML includes the forecast table and uses three figures saved alongside the page in `docs/blog/posts/post9/index_files/figure-html/`. [Data snapshot](https://github.com/Changlin-DU/Stock_Returns/tree/ff987ed36c83bf17f9644aa0e65304515e37c788/data/raw)
+
+## Check the results
+
+The revised model’s forecast error (RMSE) is **9.219 percentage points**. For comparison, the classroom model scores **9.547** and the historical-mean forecast scores **9.245**. Lower values mean more accurate forecasts on this measure.
+
+At the last holding-period end, $100 is worth **$234** with the revised model, **$189** with the classroom model and **$168** with an equal investment across all 95 stocks. One useful check is to give the revised portfolio the benchmark return in its two best relative rounds. Its ending value falls to **$167**.
 
 ---
 
