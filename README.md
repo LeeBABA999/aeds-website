@@ -1,3 +1,11 @@
+# Blog Post 9: Would I Trust a Stock Picker That More Than Doubled $100?
+
+Across 37 test rounds, I compare the classroom gradient boosting model, a revised stock picker, and a simple benchmark. The post looks at both forecast accuracy and what happened to a $100 portfolio.
+
+[Read Post 9](https://leebaba999.github.io/aeds-website/blog/posts/post9/) · [Quarto source](blog/posts/post9/index.qmd) · [Replication README](blog/posts/post9/README.md)
+
+---
+
 # Blog Post 8: Is That Wage Difference More Than Sampling Noise?
 
 All data are simulated; no download or API key is needed. The article and all Python code are in `index.qmd`. Rendering creates `data/observed_wages.csv`, tables and `summary.json` in `results/`, and three figures in `results/figures/` (including two interactive HTML charts).
