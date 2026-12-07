@@ -1,0 +1,937 @@
+---
+title: "Better Bus Forecasts—for Weekdays or Weekends?"
+subtitle: "Comparing three machine-learning models with a weekly benchmark"
+author: "Michael Li"
+date: 2026-12-07
+categories: [Machine Learning, Transportation]
+engine: knitr
+format:
+  html:
+    code-fold: true
+    code-summary: "Show R code"
+execute:
+  echo: true
+  warning: false
+  message: false
+  cache: false
+  freeze: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+
+packages <- c("knitr", "rmarkdown", "ggplot2", "ranger", "xgboost")
+missing <- packages[
+  !vapply(packages, requireNamespace, logical(1), quietly = TRUE)
+]
+
+if (length(missing)) {
+  install.packages(missing, repos = "https://cloud.r-project.org")
+}
+
+library(ggplot2)
+library(ranger)
+library(xgboost)
+
+options(timeout = 300)
+set.seed(6400)
+
+post_dir <- dirname(normalizePath(knitr::current_input(dir = TRUE)))
+knitr::opts_knit$set(root.dir = post_dir)
+
+file_at <- function(name) file.path(post_dir, name)
+
+rides_text <- function(x) {
+  format(round(1000 * x), big.mark = ",", trim = TRUE)
+}
+
+pct_text <- function(x) sprintf("%.1f", x)
+
+change_text <- function(p) {
+  if (p >= 0) {
+    sprintf("%.1f%% lower", p)
+  } else {
+    sprintf("%.1f%% higher", -p)
+  }
+}
+
+theme_set(theme_minimal(base_size = 12))
+
+colors <- c(
+  "Last week" = "#707070",
+  "Ridge regression" = "#7160A8",
+  "Random forest" = "#167A76",
+  "Boosted trees" = "#B35D2C"
+)
+```
+
+Hello everyone, welcome back! In my last post, I looked at stock returns. This time, the idea came from a bus trip. Last weekend, I took a bus to visit a friend at the Culinary Institute of America (CIA), and the journey was honestly pretty frustrating. It got me wondering how predictable bus demand really is, especially on weekends.
+
+For this post, I turned to New York City's bus ridership data. Last Tuesday's count seems like a sensible starting point for predicting this Tuesday, but could a model do better? More specifically, **does machine learning improve forecasts equally on weekdays and weekends?** Better forecasts could help anticipate citywide demand, and I wanted to see which days would actually benefit.
+
+## What information would I have?
+
+I use the MTA's official [daily ridership estimates](https://data.ny.gov/d/sayj-mze2) for buses from 2022–2025. Each model gets the weekday, time of year, and ridership 7, 14, and 28 days earlier. Those lags compare a day with the same weekday in earlier weeks. I encode the season with sine and cosine so late December stays close to early January. These counts measure rides across the system, not individual people.
+
+```{r}
+#| label: prepare-data
+
+# Reuse the saved snapshot after the first successful download.
+cache <- file.path(post_dir, "blog10_mta_bus.csv")
+
+condition <- paste(
+  "mode = 'Bus' AND date >= '2022-01-01T00:00:00'",
+  "AND date < '2026-01-01T00:00:00'"
+)
+
+source_url <- paste0(
+  "https://data.ny.gov/resource/sayj-mze2.csv?$where=",
+  URLencode(condition, reserved = TRUE),
+  "&$order=date&$limit=5000"
+)
+
+raw <- read.csv(
+  if (file.exists(cache)) cache else source_url,
+  stringsAsFactors = FALSE
+)
+
+stopifnot(all(c("date", "mode", "count") %in% names(raw)))
+raw$count <- as.numeric(raw$count)
+
+expected_dates <- seq(
+  as.Date("2022-01-01"),
+  as.Date("2025-12-31"),
+  by = "day"
+)
+
+stopifnot(
+  nrow(raw) == length(expected_dates),
+  all(raw$mode == "Bus")
+)
+
+dat <- data.frame(
+  date = as.Date(substr(raw$date, 1, 10)),
+  rides = raw$count / 1000
+)
+
+dat <- dat[order(dat$date), ]
+
+stopifnot(
+  !anyDuplicated(dat$date),
+  all(diff(dat$date) == 1),
+  !anyNA(dat),
+  all(dat$rides > 0),
+  identical(dat$date, expected_dates)
+)
+
+# All historical inputs precede the prediction target.
+for (k in c(7, 14, 28)) {
+  dat[[paste0("lag", k)]] <- c(
+    rep(NA_real_, k),
+    head(dat$rides, -k)
+  )
+}
+
+dat$weekday <- factor(
+  as.POSIXlt(dat$date)$wday,
+  levels = 0:6,
+  labels = c("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
+)
+
+angle <- 2 * pi *
+  (as.integer(format(dat$date, "%j")) - 1) / 365.25
+
+dat$season_sin <- sin(angle)
+dat$season_cos <- cos(angle)
+
+# Remove only the initial days without all three lags.
+dat <- na.omit(dat)
+
+x <- cbind(
+  model.matrix(~ weekday - 1, dat),
+  as.matrix(
+    dat[c("lag7", "lag14", "lag28", "season_sin", "season_cos")]
+  )
+)
+
+y <- dat$rides
+
+if (!file.exists(cache)) {
+  write.csv(raw, cache, row.names = FALSE)
+}
+```
+
+There is one catch with the data: past counts may have been revised. I assume a count is available once it is seven days old, but I have not reconstructed what was originally published each day. Earlier counts become inputs as time passes, so this is a sequence of daily forecasts, not a whole-year forecast made in January.
+
+## A year of recent history, tested across seasons
+
+Ridge regression fits a linear relationship while shrinking its coefficients, which helps when predictors overlap. A random forest averages many decision trees. Boosted trees build on one another, correcting earlier mistakes. All three work with exactly the same inputs.
+
+I check the models on four quarters, from October 2023 through September 2024. Before each quarter, they learn from 365 earlier days, with a seven-day gap before validation begins. This keeps training recent while checking different seasons. I choose settings and the candidate rule using mean absolute error (MAE) across all validation days: my priority is the average size of a daily miss, regardless of direction. Root mean squared error (RMSE) adds another perspective by giving large mistakes extra weight.
+
+For the final comparison, I train on 365 days ending December 24, 2024, then leave the models fixed throughout 2025. That is longer without retraining than in validation. I had already looked at 2025 in an earlier draft. Its outcomes are not used to fit or tune these models, but this remains a retrospective comparison; a new period would give me a cleaner check.
+
+```{r}
+#| label: compare-models
+
+mae <- function(a, p) mean(abs(a - p))
+rmse <- function(a, p) sqrt(mean((a - p)^2))
+
+# Ridge minimizes mean squared error + lambda * sum(beta^2).
+# Every fit learns its own scaling; the intercept is not penalized.
+fit_ridge <- function(xx, yy, lambda) {
+  center <- colMeans(xx)
+  spread <- apply(xx, 2, sd)
+  spread[spread == 0] <- 1
+
+  z <- scale(xx, center = center, scale = spread)
+
+  beta <- solve(
+    crossprod(z) / nrow(z) + diag(lambda, ncol(z)),
+    crossprod(z, yy - mean(yy)) / nrow(z)
+  )
+
+  structure(
+    list(
+      center = center,
+      spread = spread,
+      beta = beta,
+      intercept = mean(yy)
+    ),
+    class = "bus_ridge"
+  )
+}
+
+rf_grid <- expand.grid(
+  mtry = c(3, 6),
+  leaf = c(5, 20)
+)
+
+gb_grid <- expand.grid(
+  depth = c(2, 4),
+  trees = c(100, 300)
+)
+
+specs <- c(
+  lapply(
+    10^seq(-3, 2),
+    function(v) list(model = "Ridge regression", lambda = v)
+  ),
+  lapply(
+    seq_len(nrow(rf_grid)),
+    function(i) {
+      list(
+        model = "Random forest",
+        mtry = rf_grid$mtry[i],
+        leaf = rf_grid$leaf[i]
+      )
+    }
+  ),
+  lapply(
+    seq_len(nrow(gb_grid)),
+    function(i) {
+      list(
+        model = "Boosted trees",
+        depth = gb_grid$depth[i],
+        trees = gb_grid$trees[i]
+      )
+    }
+  )
+)
+
+settings <- vapply(
+  specs,
+  function(s) {
+    if (s$model == "Ridge regression") {
+      return(paste("lambda =", s$lambda))
+    }
+
+    if (s$model == "Random forest") {
+      return(sprintf(
+        "300 trees; mtry=%d; minimum splitting node size=%d",
+        s$mtry,
+        s$leaf
+      ))
+    }
+
+    sprintf(
+      "depth=%d; trees=%d; learning rate=0.05",
+      s$depth,
+      s$trees
+    )
+  },
+  character(1)
+)
+
+fit_model <- function(s, rows) {
+  xx <- x[rows, , drop = FALSE]
+  yy <- y[rows]
+
+  if (s$model == "Ridge regression") {
+    return(fit_ridge(xx, yy, s$lambda))
+  }
+
+  if (s$model == "Random forest") {
+    return(
+      ranger(
+        x = as.data.frame(xx),
+        y = yy,
+        num.trees = 300,
+        mtry = s$mtry,
+        min.node.size = s$leaf,
+        seed = 6400,
+        num.threads = 1
+      )
+    )
+  }
+
+  xgb.train(
+    params = list(
+      objective = "reg:squarederror",
+      max_depth = s$depth,
+      eta = 0.05,
+      nthread = 1,
+      seed = 6400,
+      tree_method = "hist",
+      subsample = 1,
+      colsample_bytree = 1
+    ),
+    data = xgb.DMatrix(xx, label = yy),
+    nrounds = s$trees,
+    verbose = 0
+  )
+}
+
+predict_model <- function(model, new_x) {
+  if (inherits(model, "bus_ridge")) {
+    return(
+      drop(
+        model$intercept +
+          scale(
+            new_x,
+            center = model$center,
+            scale = model$spread
+          ) %*% model$beta
+      )
+    )
+  }
+
+  if (inherits(model, "ranger")) {
+    return(
+      predict(
+        model,
+        data = as.data.frame(new_x)
+      )$predictions
+    )
+  }
+
+  as.numeric(predict(model, xgb.DMatrix(new_x)))
+}
+
+# Exactly 365 target dates before a seven-calendar-day gap.
+training_rows <- function(start) {
+  cutoff <- start - 7
+
+  rows <- which(
+    dat$date >= cutoff - 365 &
+      dat$date < cutoff
+  )
+
+  stopifnot(
+    length(rows) == 365,
+    max(dat$date[rows]) == start - 8
+  )
+
+  rows
+}
+
+starts <- as.Date(c(
+  "2023-10-01",
+  "2024-01-01",
+  "2024-04-01",
+  "2024-07-01"
+))
+
+ends <- as.Date(c(
+  "2024-01-01",
+  "2024-04-01",
+  "2024-07-01",
+  "2024-10-01"
+))
+
+cv <- matrix(
+  NA_real_,
+  nrow = length(specs),
+  ncol = length(starts)
+)
+
+base_cv <- fold_n <- numeric(length(starts))
+folds <- vector("list", length(starts))
+
+for (j in seq_along(starts)) {
+  tr <- training_rows(starts[j])
+
+  va <- which(
+    dat$date >= starts[j] &
+      dat$date < ends[j]
+  )
+
+  fold_n[j] <- length(va)
+
+  stopifnot(
+    max(dat$date[tr]) < min(dat$date[va]) - 7
+  )
+
+  base_cv[j] <- mae(y[va], dat$lag7[va])
+
+  for (i in seq_along(specs)) {
+    model <- fit_model(specs[[i]], tr)
+
+    cv[i, j] <- mae(
+      y[va],
+      predict_model(model, x[va, , drop = FALSE])
+    )
+  }
+
+  folds[[j]] <- data.frame(
+    Fold = j,
+    Train_start = min(dat$date[tr]),
+    Train_end = max(dat$date[tr]),
+    Validation_start = starts[j],
+    Validation_end = ends[j] - 1,
+    N_train = length(tr),
+    N_validation = length(va)
+  )
+}
+
+folds <- do.call(rbind, folds)
+
+# Weight quarterly MAEs by their number of days (92, 91, 91, 92).
+cv_mae <- drop(cv %*% fold_n / sum(fold_n))
+
+family <- vapply(specs, `[[`, character(1), "model")
+
+ml_names <- c(
+  "Ridge regression",
+  "Random forest",
+  "Boosted trees"
+)
+
+best <- setNames(
+  vapply(
+    ml_names,
+    function(n) {
+      ids <- which(family == n)
+      ids[which.min(cv_mae[ids])]
+    },
+    integer(1)
+  ),
+  ml_names
+)
+
+validation <- c(
+  "Last week" = weighted.mean(base_cv, fold_n),
+  setNames(cv_mae[best], ml_names)
+)
+
+chosen <- names(validation)[which.min(validation)]
+interpret_name <- ml_names[which.min(validation[ml_names])]
+model_names <- names(validation)
+
+train_rows <- training_rows(as.Date("2025-01-01"))
+test_rows <- which(dat$date >= as.Date("2025-01-01"))
+
+stopifnot(
+  length(test_rows) == 365,
+  max(dat$date[train_rows]) < as.Date("2025-01-01")
+)
+
+models <- setNames(
+  lapply(best, function(i) fit_model(specs[[i]], train_rows)),
+  ml_names
+)
+
+predictions <- data.frame(
+  date = dat$date[test_rows],
+  actual = y[test_rows],
+  check.names = FALSE
+)
+
+predictions[["Last week"]] <- dat$lag7[test_rows]
+
+for (n in ml_names) {
+  predictions[[n]] <- predict_model(
+    models[[n]],
+    x[test_rows, , drop = FALSE]
+  )
+}
+
+stopifnot(
+  all(is.finite(as.matrix(predictions[, -1])))
+)
+
+score <- data.frame(
+  Model = model_names,
+  Validation_MAE = as.numeric(validation),
+  Test_MAE = vapply(
+    model_names,
+    function(n) mae(predictions$actual, predictions[[n]]),
+    numeric(1)
+  ),
+  Test_RMSE = vapply(
+    model_names,
+    function(n) rmse(predictions$actual, predictions[[n]]),
+    numeric(1)
+  ),
+  row.names = NULL
+)
+
+score$Improvement_pct <- 100 * (
+  1 - score$Test_MAE / score$Test_MAE[1]
+)
+
+tuning <- data.frame(
+  Model = family,
+  Settings = settings,
+  CV_MAE = cv_mae
+)
+
+colnames(cv) <- paste0(
+  "Fold_",
+  seq_along(starts),
+  "_MAE"
+)
+
+tuning <- cbind(tuning, cv)
+
+selected <- score[score$Model == chosen, ]
+best_test <- score$Model[which.min(score$Test_MAE)]
+
+selected_settings <- if (chosen == "Last week") {
+  "the unchanged weekly rule"
+} else {
+  settings[best[[chosen]]]
+}
+
+comparison <- if (best_test == chosen) {
+  "It also has the lowest MAE in the holdout."
+} else {
+  paste0(
+    best_test,
+    " has the lowest holdout MAE. ",
+    "Validation success did not guarantee the best performance a year later."
+  )
+}
+
+rmse_improvement <- 100 * (
+  1 - selected$Test_RMSE / score$Test_RMSE[1]
+)
+
+ultimate <- if (
+  chosen == "Last week" ||
+    selected$Test_MAE >= score$Test_MAE[1]
+) {
+  "Last week"
+} else {
+  chosen
+}
+
+decision <- if (
+  ultimate == "Last week" &&
+    chosen != "Last week"
+) {
+  paste0(
+    chosen,
+    " earned the validation nomination, but its holdout result ",
+    "does not justify replacing the benchmark on my primary metric, MAE."
+  )
+} else if (ultimate == "Last week") {
+  paste0(
+    "The simple benchmark earned the validation choice, ",
+    "so extra complexity has not earned a place in this forecast."
+  )
+} else {
+  paste0(
+    "It earned the validation choice and improved holdout MAE, ",
+    "although that advantage still needs confirmation on new data."
+  )
+}
+
+report <- score[, 1:4]
+
+names(report) <- c(
+  "Forecast",
+  "Validation MAE",
+  "2025 MAE",
+  "2025 RMSE"
+)
+
+knitr::kable(
+  report,
+  digits = 1,
+  row.names = FALSE,
+  caption = paste(
+    "Errors in thousands of rides per day.",
+    "Lower is better; validation determines the candidate model."
+  )
+)
+```
+
+**`r chosen` wins the validation comparison.** In 2025, though, its MAE is **`r rides_text(selected$Test_MAE)` rides per day**, compared with **`r rides_text(score$Test_MAE[1])`** for last week's rule.
+
+None of the three models beats that simple rule on overall MAE. Ridge and the forest are about `r pct_text(-score$Improvement_pct[score$Model == "Ridge regression"])`% and `r pct_text(-selected$Improvement_pct)`% worse; boosting is almost tied. Still, all three reduce RMSE, including a **`r pct_text(rmse_improvement)`% reduction** for the forest. They look better when large misses receive extra weight, even though the average absolute miss has not fallen.
+
+## Where does the extra work help—or hurt?
+
+```{r}
+#| label: fig-day-types
+#| fig-cap: "Daily errors in the 2025 holdout: 261 weekdays and 104 weekend days. Holidays remain in their calendar day group."
+#| fig-width: 8
+#| fig-height: 4.5
+
+day_type <- ifelse(
+  dat$weekday[test_rows] %in% c("Sat", "Sun"),
+  "Weekend",
+  "Weekday"
+)
+
+subgroup <- do.call(
+  rbind,
+  lapply(
+    c("Weekday", "Weekend"),
+    function(g) {
+      ids <- which(day_type == g)
+
+      data.frame(
+        Day = g,
+        Model = model_names,
+        N = length(ids),
+        MAE = vapply(
+          model_names,
+          function(n) {
+            mae(
+              predictions$actual[ids],
+              predictions[[n]][ids]
+            )
+          },
+          numeric(1)
+        )
+      )
+    }
+  )
+)
+
+subgroup$Improvement_pct <- NA_real_
+
+for (g in c("Weekday", "Weekend")) {
+  ids <- which(subgroup$Day == g)
+
+  base <- subgroup$MAE[
+    subgroup$Day == g &
+      subgroup$Model == "Last week"
+  ]
+
+  subgroup$Improvement_pct[ids] <- 100 * (
+    1 - subgroup$MAE[ids] / base
+  )
+}
+
+wd <- subgroup[
+  subgroup$Day == "Weekday" &
+    subgroup$Model == chosen,
+]
+
+we <- subgroup[
+  subgroup$Day == "Weekend" &
+    subgroup$Model == chosen,
+]
+
+subgroup_sentence <- if (chosen == "Last week") {
+  paste(
+    "The benchmark won overall validation;",
+    "the other bars show whether either day group nevertheless",
+    "benefits from the more complex alternatives."
+  )
+} else if (
+  wd$Improvement_pct < 0 &&
+    we$Improvement_pct >= 0
+) {
+  "A weekend gain comes alongside worse weekday forecasts."
+} else if (
+  wd$Improvement_pct >= 0 &&
+    we$Improvement_pct < 0
+) {
+  "A weekday gain comes alongside worse weekend forecasts."
+} else if (
+  wd$Improvement_pct < 0 &&
+    we$Improvement_pct < 0
+) {
+  "Neither day group improves on the weekly benchmark."
+} else {
+  "Both day groups improve, although the size of the gain differs."
+}
+
+gb_wd <- subgroup$Improvement_pct[
+  subgroup$Day == "Weekday" &
+    subgroup$Model == "Boosted trees"
+]
+
+gb_we <- subgroup$Improvement_pct[
+  subgroup$Day == "Weekend" &
+    subgroup$Model == "Boosted trees"
+]
+
+subgroup$Day <- factor(
+  subgroup$Day,
+  levels = c("Weekday", "Weekend")
+)
+
+subgroup$Model <- factor(
+  subgroup$Model,
+  levels = model_names
+)
+
+p_day <- ggplot(
+  subgroup,
+  aes(Day, MAE, fill = Model)
+) +
+  geom_col(
+    position = position_dodge(0.8),
+    width = 0.7
+  ) +
+  geom_text(
+    aes(label = sprintf("%.1f", MAE)),
+    position = position_dodge(0.8),
+    vjust = -0.4,
+    size = 3.2
+  ) +
+  scale_fill_manual(values = colors) +
+  scale_y_continuous(
+    expand = expansion(mult = c(0, 0.13))
+  ) +
+  labs(
+    x = NULL,
+    y = "MAE (thousand rides per day)",
+    fill = NULL
+  ) +
+  theme(legend.position = "bottom")
+
+print(p_day)
+```
+
+The split tells a more specific story. The forest's weekday MAE is `r change_text(wd$Improvement_pct)` than the benchmark, while its weekend MAE is `r change_text(we$Improvement_pct)`. Boosting goes the other way: `r change_text(gb_wd)` on weekdays and `r change_text(gb_we)` on weekends. Each percentage uses that group's own benchmark. I would be cautious about the forest's small weekend gain: one year's result does not show that it will last. Choosing different models for weekdays and weekends would also need its own validation.
+
+## How does the model use last week's count?
+
+```{r}
+#| label: fig-ale
+#| fig-cap: "Binned ALE for lag7, using only the final model's 365 training observations. Zero is the centered reference, not zero predicted ridership. Tick marks show observed lag7 values; the curve is not a confidence interval."
+#| fig-width: 7
+#| fig-height: 4.2
+
+# Average local prediction changes within 10 quantile bins,
+# accumulate them, then center the interpolated curve over
+# the observed training values.
+make_ale <- function(
+  model,
+  reference,
+  feature = "lag7",
+  bins = 10
+) {
+  z <- reference[, feature]
+
+  edges <- unique(
+    as.numeric(
+      quantile(z, seq(0, 1, length.out = bins + 1))
+    )
+  )
+
+  stopifnot(length(edges) >= 3)
+
+  bin <- findInterval(
+    z,
+    edges,
+    all.inside = TRUE,
+    rightmost.closed = TRUE
+  )
+
+  k <- length(edges) - 1L
+  counts <- tabulate(bin, nbins = k)
+
+  stopifnot(all(counts > 0))
+
+  delta <- vapply(
+    seq_len(k),
+    function(j) {
+      rows <- which(bin == j)
+
+      lo <- reference[rows, , drop = FALSE]
+      hi <- reference[rows, , drop = FALSE]
+
+      lo[, feature] <- edges[j]
+      hi[, feature] <- edges[j + 1]
+
+      mean(
+        predict_model(model, hi) -
+          predict_model(model, lo)
+      )
+    },
+    numeric(1)
+  )
+
+  accumulated <- c(0, cumsum(delta))
+
+  center <- mean(
+    approx(
+      edges,
+      accumulated,
+      xout = z,
+      rule = 2
+    )$y
+  )
+
+  list(
+    curve = data.frame(
+      Lag7 = edges,
+      ALE = accumulated - center
+    ),
+    bins = data.frame(
+      Lower = head(edges, -1),
+      Upper = tail(edges, -1),
+      N = counts,
+      Local_change = delta
+    ),
+    reference = z
+  )
+}
+
+reference <- x[train_rows, , drop = FALSE]
+
+ale <- make_ale(
+  models[[interpret_name]],
+  reference
+)
+
+q <- quantile(ale$reference, c(0.1, 0.9))
+
+effect <- approx(
+  ale$curve$Lag7,
+  ale$curve$ALE,
+  xout = q
+)$y
+
+ale_change <- diff(effect)
+
+ale_model_note <- if (chosen == "Last week") {
+  paste0(
+    "The weekly benchmark won validation. This curve explains ",
+    interpret_name,
+    ", the best machine-learning alternative, ",
+    "rather than the selected benchmark."
+  )
+} else {
+  paste0(
+    "The curve explains ",
+    interpret_name,
+    ", the validation-selected model."
+  )
+}
+
+p_ale <- ggplot(
+  ale$curve,
+  aes(Lag7, ALE)
+) +
+  geom_hline(
+    yintercept = 0,
+    linetype = 2,
+    color = "gray60"
+  ) +
+  geom_line(
+    color = colors[[interpret_name]],
+    linewidth = 0.9
+  ) +
+  geom_point(
+    color = colors[[interpret_name]],
+    size = 2
+  ) +
+  geom_rug(
+    data = data.frame(Lag7 = ale$reference),
+    aes(x = Lag7),
+    inherit.aes = FALSE,
+    sides = "b",
+    alpha = 0.18
+  ) +
+  labs(
+    x = "Ridership seven days earlier (thousand rides)",
+    y = "Centered ALE (thousand predicted rides)",
+    title = interpret_name
+  )
+
+print(p_ale)
+```
+
+`r ale_model_note` To see how it uses last week's count, I turn to [accumulated local effects (ALE)](https://arxiv.org/abs/1612.08468). Within ten ranges of observed `lag7` values, I compare predictions at each range's endpoints while keeping the other inputs unchanged. I then average and add those local changes together. Keeping comparisons local helps reduce the unrealistic input combinations that ordinary partial dependence can create with correlated predictors.
+
+The curve rises overall: between the 10th and 90th percentiles of training `lag7`, the estimated effect increases by about **`r rides_text(abs(ale_change))` rides**. But it barely moves around **1.26–1.35 million** previous-week rides before climbing again. The forest is not using one constant adjustment across the range. I read that bend as a feature of this fitted model, not a real-world demand threshold. This ten-bin approximation describes one input's model effect, rather than the full difference between busy and quiet days. It does not establish causation or rank the inputs.
+
+## Takeaway
+
+**The gains are not consistent across weekdays and weekends.** The forest does a little better on weekends but worse on weekdays; boosting shows the opposite pattern. Looking at the groups separately changes how I read the yearly scores.
+
+For now, I'd stick with **last week's rule**. The forest looked best in validation and lowered RMSE in 2025, but its average absolute miss was still larger. I would want to see improvement on a new period before switching. And even a good citywide forecast would need route-level service information before helping decide where buses should go.
+
+```{r}
+#| label: save-results
+#| include: false
+
+outputs <- list(
+  scores = score,
+  tuning = tuning,
+  folds = folds,
+  predictions = predictions,
+  day_types = subgroup,
+  ale = ale$curve,
+  ale_bins = ale$bins
+)
+
+for (n in names(outputs)) {
+  write.csv(
+    outputs[[n]],
+    file_at(paste0("blog10_", n, ".csv")),
+    row.names = FALSE
+  )
+}
+
+write.csv(
+  data.frame(date = dat$date[train_rows]),
+  file_at("blog10_training_dates.csv"),
+  row.names = FALSE
+)
+
+ggsave(
+  file_at("blog10_day_types.png"),
+  p_day,
+  width = 8,
+  height = 4.5,
+  dpi = 160
+)
+
+ggsave(
+  file_at("blog10_ale.png"),
+  p_ale,
+  width = 7,
+  height = 4.2,
+  dpi = 160
+)
+
+writeLines(
+  source_url,
+  file_at("blog10_source_url.txt")
+)
+
+writeLines(
+  capture.output(sessionInfo()),
+  file_at("blog10_session.txt")
+)
+```

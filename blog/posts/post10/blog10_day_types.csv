@@ -1,0 +1,9 @@
+"Day","Model","N","MAE","Improvement_pct"
+"Weekday","Last week",261,114.940957854406,0
+"Weekday","Ridge regression",261,120.511354401364,-4.84631122877328
+"Weekday","Random forest",261,120.663003846252,-4.97824804896252
+"Weekday","Boosted trees",261,111.422847581418,3.06079776840286
+"Weekend","Last week",104,52.3798365384615,0
+"Weekend","Ridge regression",104,52.8746758359226,-0.944713328950075
+"Weekend","Random forest",104,51.8089932412674,1.089814964915
+"Weekend","Boosted trees",104,61.723908987192,-17.8390637814788
