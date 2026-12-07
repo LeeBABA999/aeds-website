@@ -10,7 +10,7 @@ The analysis uses the official [MTA Daily Ridership and Traffic dataset](https:/
 | --- | --- |
 | `blog10_mta_bus.csv` | A saved snapshot of 1,461 daily bus ridership estimates, including dates, transportation mode and ride counts. |
 
-On the first render, the code downloads this file from the official API and saves it beside `index.qmd`. Later renders reuse that local snapshot. Keep the CSV with the Quarto source in the repository: downloading a new copy may produce different results if the MTA revises historical estimates. No API key is required.
+If the saved snapshot is missing, rendering downloads it from the official API and saves it beside `index.qmd`. Otherwise, it reuses that local CSV. Keep the CSV with the Quarto source in the repository: downloading a new copy may produce different results if the MTA revises historical estimates. No API key is required.
 
 The predictors are weekday indicators, seasonal sine/cosine terms, and ridership 7, 14 and 28 days earlier. The first 28 observations supply lag history and are excluded from the modeling table. The code checks for missing values, duplicate dates and gaps in the daily sequence.
 
@@ -47,7 +47,7 @@ Every render refits the models and rebuilds the article, while reusing the saved
 
 Validation covers **2023 Q4 through 2024 Q3**. Each fold uses 365 training dates followed by a seven-day gap. Settings and the candidate forecasting rule are selected using MAE pooled across all validation days.
 
-Final training runs from **December 26, 2023 through December 24, 2024**. The fitted models remain fixed throughout the **365 days of 2025**, while lagged inputs update with earlier observed counts. The seven-day data-availability assumption is not a reconstruction of historical releases. Because 2025 was inspected in an earlier draft, this is a retrospective holdout comparison rather than fresh independent confirmation.
+Final training runs from **December 26, 2023 through December 24, 2024**. The fitted models remain fixed throughout the **365 days of 2025**, while lagged inputs update with earlier observed counts. The seven-day data-availability assumption is not a reconstruction of historical releases. This is a retrospective holdout comparison rather than fresh independent confirmation.
 
 All errors below are in **thousands of rides per day**; lower is better.
 

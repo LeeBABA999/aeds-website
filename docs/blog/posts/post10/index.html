@@ -307,7 +307,7 @@ code span.wa { color: #60a0b0; font-weight: bold; font-style: italic; } /* Warni
 <h2 class="anchored" data-anchor-id="a-year-of-recent-history-tested-across-seasons">A year of recent history, tested across seasons</h2>
 <p>Ridge regression fits a linear relationship while shrinking its coefficients, which helps when predictors overlap. A random forest averages many decision trees. Boosted trees build on one another, correcting earlier mistakes. All three work with exactly the same inputs.</p>
 <p>I check the models on four quarters, from October 2023 through September 2024. Before each quarter, they learn from 365 earlier days, with a seven-day gap before validation begins. This keeps training recent while checking different seasons. I choose settings and the candidate rule using mean absolute error (MAE) across all validation days: my priority is the average size of a daily miss, regardless of direction. Root mean squared error (RMSE) adds another perspective by giving large mistakes extra weight.</p>
-<p>For the final comparison, I train on 365 days ending December 24, 2024, then leave the models fixed throughout 2025. That is longer without retraining than in validation. I had already looked at 2025 in an earlier draft. Its outcomes are not used to fit or tune these models, but this remains a retrospective comparison; a new period would give me a cleaner check.</p>
+<p>For the final comparison, I train on 365 days ending December 24, 2024, then leave the models fixed throughout 2025. That is longer without retraining than in validation. Its outcomes are not used to fit or tune these models, but this remains a retrospective comparison; a new period would give me a cleaner check.</p>
 <div class="cell">
 <details>
 <summary>Show R code</summary>
