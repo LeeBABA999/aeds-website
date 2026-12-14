@@ -1,0 +1,820 @@
+---
+title: "Which Treasury Yield Moves More When the Fed Tightens?"
+subtitle: "A Bayesian look at the gap between two-year and ten-year yields"
+author: "Michael Li"
+date: "2026-12-14"
+categories: [Macroeconomics, Bayesian SVAR, Monetary Policy]
+engine: knitr
+format:
+  html:
+    code-fold: true
+    code-summary: "Show R code"
+    toc: true
+execute:
+  echo: true
+  warning: false
+  message: false
+  cache: false
+  freeze: false
+---
+
+Hello everyone, welcome back! When I was forecasting New York bus ridership, I judged my model by how far off it was. With interest rates, I'm more interested in what caused the miss.
+
+Suppose the Fed unexpectedly pushes the monthly average federal funds rate up 25 basis points (bp), or 0.25 percentage point. **Three months later, which Treasury yield has risen more, the two-year or the ten-year?** For a business deciding how long to lock in a borrowing rate, the difference matters.
+
+## What counts as a surprise?
+
+I used monthly U.S. data from 1985 through 2007, before the near-zero rate years. FRED provides seasonally adjusted [unemployment](https://fred.stlouisfed.org/series/UNRATE) and [CPI](https://fred.stlouisfed.org/series/CPIAUCSL) data, plus monthly averages for the [effective federal funds rate](https://fred.stlouisfed.org/series/FEDFUNDS), [two-year yield](https://fred.stlouisfed.org/series/GS2) and [ten-year yield](https://fred.stlouisfed.org/series/GS10). Monthly inflation equals 100 times the change in log CPI, starting with December 1984's index.
+
+```{r}
+#| label: data-and-lags
+
+library(ggplot2)
+
+options(timeout = max(120, getOption("timeout")))
+
+# Official FRED series
+ids <- c("UNRATE", "CPIAUCSL", "FEDFUNDS", "GS2", "GS10")
+
+dates <- seq(
+  as.Date("1984-12-01"),
+  as.Date("2007-12-01"),
+  by = "month"
+)
+
+cache <- "fred11.csv"
+
+# Download each series directly from FRED
+fetch <- function(id) {
+
+  url <- paste0(
+    "https://fred.stlouisfed.org/graph/fredgraph.csv?id=",
+    id
+  )
+
+  x <- read.csv(url, na.strings = ".")
+
+  stopifnot(
+    ncol(x) == 2,
+    names(x)[2] == id
+  )
+
+  names(x)[1] <- "date"
+  x$date <- as.Date(x$date)
+
+  x[x$date %in% dates, ]
+}
+
+# Reuse the saved data snapshot when available
+d <- if (file.exists(cache)) {
+  read.csv(cache)
+} else {
+  Reduce(
+    function(a, b) merge(a, b, by = "date"),
+    lapply(ids, fetch)
+  )
+}
+
+d$date <- as.Date(d$date)
+
+# Check dates, variable names and missing observations
+stopifnot(
+  identical(names(d), c("date", ids)),
+  identical(d$date, dates),
+  all(is.finite(as.matrix(d[ids]))),
+  all(d$CPIAUCSL > 0)
+)
+
+if (!file.exists(cache)) {
+  write.csv(d, cache, row.names = FALSE)
+}
+
+# Construct the five monthly variables
+z <- cbind(
+  U   = d$UNRATE[-1],
+  CPI = 100 * diff(log(d$CPIAUCSL)),
+  Fed = d$FEDFUNDS[-1],
+  Y2  = d$GS2[-1],
+  Y10 = d$GS10[-1]
+)
+
+# VAR with three monthly lags and an intercept
+p <- 3L
+m <- ncol(z)
+
+ix <- (p + 1):nrow(z)
+
+Y <- z[ix, ]
+
+lags <- lapply(
+  1:p,
+  function(j) z[ix - j, ]
+)
+
+X <- cbind(1, do.call(cbind, lags))
+
+n <- nrow(Y)
+k <- ncol(X)
+
+v <- colnames(z)
+
+colnames(X) <- c(
+  "constant",
+  unlist(lapply(
+    1:p,
+    function(j) paste0(v, "_L", j)
+  ))
+)
+```
+
+I used a vector autoregression (VAR) to forecast each variable from three months of history for all five. That left `r n` monthly observations for estimation.
+
+Imagine hiring picks up unexpectedly. The Fed raises rates in response. My forecast misses, even though policymakers followed their usual playbook. A reduced-form VAR shows how forecast errors move together, but several different shocks could explain the same pattern.
+
+My **Bayesian structural VAR** orders unemployment first, then inflation, the funds rate, the two-year yield and the ten-year yield. Each can react within the month to its own shock and earlier ones in the list. A Cholesky decomposition uses this rule to separate the errors into uncorrelated shocks.
+
+I assume traders react quickly while hiring and prices adjust slowly. What's left of the rate surprise after accounting for unemployment and inflation news becomes my policy shock. The tricky assumption here is that the Fed doesn't react to independent bond-market news that month.
+
+## How much do the estimates vary?
+
+With `r k * m` coefficients, it's easy to mistake noise for a pattern. My **prior** favors persistence in rates and unemployment and pulls other effects toward zero, especially at longer lags. The **likelihood** measures how well each model explains the data under normally distributed errors. The two combine to give a **posterior distribution** over coefficients and error covariances.
+
+I used Gibbs sampling, a Markov chain Monte Carlo (MCMC) method. I drew coefficients given the error covariance, then updated the covariance given those coefficients. Repeating this let me trace the same policy shock through thousands of plausible models.
+
+```{r}
+#| label: gibbs-and-responses
+
+# --------------------------------------------
+# 1. Specify the Bayesian prior
+# --------------------------------------------
+
+# B | Sigma has a matrix-normal prior.
+# Sigma has an inverse-Wishart prior.
+# Innovation scales are in percentage points.
+
+s <- c(.20, .25, .25, .30, .25)
+
+M0 <- matrix(0, k, m)
+
+# Persistent own lags, except monthly inflation
+M0[2:(m + 1), ] <- diag(
+  c(.9, 0, .9, .9, .9)
+)
+
+# Longer lags receive stronger shrinkage
+D <- diag(c(
+  1e-4,
+  (rep(1:p, each = m) * rep(s, p) / .3)^2
+))
+
+nu0 <- m + 2
+S0 <- diag(s^2)
+
+# --------------------------------------------
+# 2. Calculate posterior quantities
+# --------------------------------------------
+
+Q <- crossprod(X) + D
+
+M <- solve(
+  Q,
+  crossprod(X, Y) + D %*% M0
+)
+
+Sn <- S0 +
+  crossprod(Y - X %*% M) +
+  crossprod(M - M0, D %*% (M - M0))
+
+L <- t(chol(chol2inv(chol(Q))))
+
+# --------------------------------------------
+# 3. Set up four Gibbs chains
+# --------------------------------------------
+
+H <- 24L
+keep <- 2000L
+warm <- 500L
+
+# Different initial covariance scales
+starts <- c(.25, .5, 2, 4)
+
+C <- length(starts)
+
+low <- lower.tri(S0, diag = TRUE)
+
+labels <- c(
+  as.vector(
+    outer(colnames(X), v, paste, sep = "->")
+  ),
+  outer(v, v, paste, sep = "/")[low],
+  "root",
+  "spread3"
+)
+
+# Store coefficients, covariances and diagnostics
+mon <- array(
+  NA_real_,
+  c(keep, C, length(labels)),
+  dimnames = list(NULL, NULL, labels)
+)
+
+# Five variables, main spread and alternative spread
+ir <- array(
+  NA_real_,
+  c(keep * C, H + 1, 7)
+)
+
+# Lower part of the VAR companion matrix
+shift <- diag(m * p)[1:(m * (p - 1)), ]
+
+# --------------------------------------------
+# 4. Gibbs sampling and structural responses
+# --------------------------------------------
+
+for (ch in seq_len(C)) {
+
+  set.seed(6400 + ch)
+
+  Sigma <- starts[ch] * S0
+
+  for (i in seq_len(warm + keep)) {
+
+    # Draw B conditional on Sigma
+    B <- M +
+      L %*%
+      matrix(rnorm(k * m), k, m) %*%
+      chol(Sigma)
+
+    # Draw Sigma conditional on B
+    scale_i <- Sn +
+      crossprod(B - M, Q %*% (B - M))
+
+    Sigma <- solve(
+      rWishart(
+        1,
+        nu0 + n + k,
+        solve(scale_i)
+      )[, , 1]
+    )
+
+    # Discard warm-up iterations
+    if (i <= warm) next
+
+    j <- i - warm
+    r <- (ch - 1) * keep + j
+
+    # Construct the companion matrix
+    Fmat <- rbind(
+      t(B[-1, ]),
+      shift
+    )
+
+    # Check dynamic stability
+    root <- max(
+      Mod(eigen(Fmat, only.values = TRUE)$values)
+    )
+
+    # Main recursive identification
+    # Ordering: U, CPI, Fed, Y2, Y10
+
+    P <- t(chol(Sigma))
+
+    # Normalize the policy shock to +0.25 percentage point
+    main <- .25 * P[, 3] / P[3, 3]
+
+    # Alternative identification
+    # Policy is ordered after both Treasury yields.
+    # Only the funds rate can move on impact.
+
+    last <- c(0, 0, .25, 0, 0)
+
+    state <- rbind(
+      cbind(main, last),
+      matrix(0, m * (p - 1), 2)
+    )
+
+    # Generate responses from month 0 through month 24
+    for (h in 0:H) {
+
+      # Convert percentage points to basis points
+      # Calculate both spreads within the same draw
+
+      ir[r, h + 1, ] <- 100 * c(
+        state[1:m, 1],
+        state[5, ] - state[4, ]
+      )
+
+      state <- Fmat %*% state
+    }
+
+    # Monitor unrestricted posterior draws
+    mon[j, ch, ] <- c(
+      B,
+      Sigma[low],
+      root,
+      ir[r, 4, 6]
+    )
+  }
+}
+```
+
+```{r}
+#| label: convergence-and-intervals
+
+# --------------------------------------------
+# 5. MCMC convergence diagnostics
+# --------------------------------------------
+
+diagnose <- function(x) {
+
+  half <- nrow(x) %/% 2
+
+  # Split each chain into two halves
+  a <- cbind(
+    x[1:half, ],
+    x[half + 1:half, ]
+  )
+
+  # Rank-normalized split R-hat
+  split_r <- function(y) {
+
+    u <- matrix(
+      qnorm(
+        (rank(y) - 3/8) / (length(y) + 1/4)
+      ),
+      nrow(y)
+    )
+
+    sqrt(
+      1 - 1/half +
+        var(colMeans(u)) / mean(apply(u, 2, var))
+    )
+  }
+
+  # Approximate effective sample size
+  # using nonoverlapping batches of 50 draws
+
+  batches <- colMeans(
+    matrix(x, nrow = 50)
+  )
+
+  ess <- length(x) * var(c(x)) /
+    (50 * var(batches))
+
+  # Include folded R-hat to check differences in scale
+  c(
+    Rhat = max(
+      split_r(a),
+      split_r(abs(a - median(a)))
+    ),
+    ESS = min(length(x), ess)
+  )
+}
+
+checks <- t(apply(mon, 3, diagnose))
+
+stopifnot(all(is.finite(checks)))
+
+write.csv(
+  checks,
+  "diagnostics11.csv"
+)
+
+worst <- max(checks[, "Rhat"])
+fewest <- floor(min(checks[, "ESS"]))
+
+# --------------------------------------------
+# 6. Retain dynamically stable draws for IRFs
+# --------------------------------------------
+
+stable <- as.vector(mon[, , "root"]) < 1
+
+stopifnot(sum(stable) > 0)
+
+series <- c(
+  "Unemployment",
+  "Monthly CPI inflation",
+  "Fed funds rate",
+  "Two-year yield",
+  "Ten-year yield",
+  "10y minus 2y",
+  "Spread, policy last"
+)
+
+post <- ir[stable, , , drop = FALSE]
+
+# Posterior median and 90% credible intervals
+tab <- expand.grid(
+  month = 0:H,
+  series = series,
+  stringsAsFactors = FALSE
+)
+
+for (q in c(5, 50, 95)) {
+
+  tab[[paste0("p", q)]] <- c(
+    apply(
+      post,
+      2:3,
+      quantile,
+      probs = q / 100
+    )
+  )
+}
+
+# Posterior probability of a negative response
+tab$prob_negative <- c(
+  apply(post < 0, 2:3, mean)
+)
+
+write.csv(
+  tab,
+  "responses11.csv",
+  row.names = FALSE
+)
+
+# Helper functions for automatically generated text
+row_at <- function(j, h) {
+  tab[
+    tab$series == series[j] &
+      tab$month == h,
+  ]
+}
+
+mid <- function(j, h) {
+  sprintf("%.1f", row_at(j, h)$p50)
+}
+
+band <- function(j, h) {
+
+  a <- row_at(j, h)
+
+  sprintf(
+    "%.1f to %.1f",
+    a$p5,
+    a$p95
+  )
+}
+
+prob <- function(j, h) {
+  sprintf(
+    "%.1f%%",
+    100 * row_at(j, h)$prob_negative
+  )
+}
+```
+
+```{r}
+#| label: fig-chains
+#| fig-width: 8
+#| fig-height: 4
+#| fig-cap: "Each panel tracks one Gibbs chain's estimate of the three-month response of the ten-year minus two-year yield spread, in basis points."
+
+trace <- data.frame(
+  draw = rep(seq_len(keep), C),
+  chain = factor(
+    rep(seq_len(C), each = keep)
+  ),
+  spread = as.vector(
+    mon[, , "spread3"]
+  )
+)
+
+theme_set(
+  theme_minimal(base_size = 12) +
+    theme(
+      panel.grid.minor = element_blank(),
+      strip.text = element_text(face = "bold")
+    )
+)
+
+g1 <- ggplot(trace, aes(draw, spread)) +
+
+  geom_line(
+    colour = "#245581",
+    linewidth = .24,
+    alpha = .7
+  ) +
+
+  facet_wrap(
+    ~chain,
+    ncol = 2,
+    labeller = label_both
+  ) +
+
+  labs(
+    x = "Draw after warm-up",
+    y = "Month 3 spread response (bp)"
+  )
+
+ggsave(
+  "chains11.png",
+  g1,
+  width = 8,
+  height = 4,
+  dpi = 160
+)
+
+g1
+```
+
+I started four chains at different error variances and discarded `r warm` warm-up draws per chain. The traces cover similar ranges without drifting apart. [Split R-hat](https://mc-stan.org/rstan/reference/Rhat.html) compares variation within and across chains. Its maximum across `r nrow(checks)` quantities was **`r sprintf("%.4f", worst)`**, close to one. Even after accounting for dependence between draws, the smallest estimated effective sample size was **`r format(fewest, big.mark = ",")`**.
+
+## Where does the quarter point go?
+
+I checked all `r format(length(stable), big.mark = ",")` draws. For the responses, I used the `r format(sum(stable), big.mark = ",")` stable ones, where shocks eventually fade.
+
+For each draw, I ran the same two years twice. Only one path gets the initial 25 bp shock. Neither gets further shocks. The difference is the **impulse response**. I calculated the ten-year minus two-year spread within each draw to preserve how the yields move together.
+
+```{r}
+#| label: fig-irf
+#| fig-width: 8
+#| fig-height: 7
+#| fig-cap: "Lines show posterior medians relative to the no-shock path. Each pointwise 90% credible interval spans the middle 90% of stable draws at that month under the assumed ordering. Vertical scales differ."
+
+plotdata <- tab[
+  tab$series %in% series[1:6],
+]
+
+plotdata$series <- factor(
+  plotdata$series,
+  levels = series[1:6]
+)
+
+g2 <- ggplot(
+  plotdata,
+  aes(month, p50)
+) +
+
+  geom_ribbon(
+    aes(ymin = p5, ymax = p95),
+    fill = "#A3D8D2",
+    alpha = .75
+  ) +
+
+  geom_hline(
+    yintercept = 0,
+    colour = "grey40",
+    linetype = 2
+  ) +
+
+  geom_line(
+    colour = "#005653",
+    linewidth = .9
+  ) +
+
+  facet_wrap(
+    ~series,
+    ncol = 2,
+    scales = "free_y"
+  ) +
+
+  scale_x_continuous(
+    breaks = seq(0, H, 6)
+  ) +
+
+  labs(
+    x = "Months since the shock",
+    y = "Change from the no-shock path (bp)"
+  )
+
+ggsave(
+  "responses11.png",
+  g2,
+  width = 8,
+  height = 7,
+  dpi = 160
+)
+
+g2
+```
+
+At month three, the median funds rate response is `r mid(3,3)` bp. The two-year yield is **`r mid(4,3)` bp** above baseline and the ten-year just **`r mid(5,3)` bp**. If investors expect higher short rates for a year, that's half a two-year bond's life but only a tenth of a ten-year bond's. The [term premium](https://www.federalreserve.gov/econres/notes/feds-notes/the-treasury-tantrum-of-2023-20240903.html), compensation for interest rate risk, can change too.
+
+That's how the curve can flatten even as both yields rise. The spread falls `r sprintf("%.1f", -row_at(6,0)$p50)` bp immediately and `r sprintf("%.1f", -row_at(6,3)$p50)` bp by month three, when the **90% credible interval runs from `r band(6,3)` bp**. The median decline shrinks to `r sprintf("%.1f", -row_at(6,12)$p50)` bp by month 12. By month 24, the interval includes zero.
+
+Unemployment surprised me. By month three it's about `r sprintf("%.2f", -row_at(1,3)$p50/100)` percentage point lower, while monthly inflation's interval straddles zero. Maybe the Fed saw economic strength my model missed. I'd hesitate to credit the hike for that dip.
+
+## What if the Fed watches the bond market?
+
+Imagine a stronger-than-expected retail sales report pushes Treasury yields higher early in the month. If the Fed raises rates a few weeks later in response to the same news, my original model could attribute part of that earlier movement in yields to a policy decision that hadn't even happened yet.
+
+I kept the same VAR but put the funds rate last. Now I also take out the part of the rate surprise explained by unexpected moves in bond yields that month. That forces both yields' initial responses to zero, so I went back to month three.
+
+```{r}
+#| label: tbl-timing
+#| tbl-cap: "Response of the ten-year minus two-year spread in basis points. Each cell reports the median and pointwise 90% credible interval."
+
+cell <- function(j, h) {
+
+  paste0(
+    mid(j, h),
+    " (",
+    band(j, h),
+    ")"
+  )
+}
+
+at <- c(0, 3, 12, 24)
+
+knitr::kable(
+  data.frame(
+    Month = at,
+
+    "Policy before yields" = sapply(
+      at, function(h) cell(6, h)
+    ),
+
+    "Policy ordered last" = sapply(
+      at, function(h) cell(7, h)
+    ),
+
+    check.names = FALSE
+  )
+)
+```
+
+A flatter curve still shows up in `r prob(7,3)` of draws. But the interval now runs from `r band(7,3)` bp, leaving room for a slight steepening.
+
+## Takeaway
+
+The **two-year yield** rose more in my main model. Letting the Fed respond to bond-market news within the month cut the estimated three-month flattening from **`r sprintf("%.1f", -row_at(6,3)$p50)` bp** to **`r sprintf("%.1f", -row_at(7,3)$p50)` bp**. 
+
+For a business considering a ten-year loan, a flatter yield curve might sound like good news at first. But in my main model, the ten-year Treasury yield still rises, meaning that long-term borrowing could become more expensive even as the gap between short-term and long-term rates narrows.
+
+The posterior draws tell me how uncertain each estimate is. They can't tell me who moved first. A surprise to my monthly model might have been old news to traders. That's why I'd look at yields just before and after Fed announcements.
+
+```{r}
+#| label: replication-guide
+#| include: false
+
+# --------------------------------------------
+# 7. Generate the replication guide
+# --------------------------------------------
+
+writeLines(
+  capture.output(sessionInfo()),
+  "session11.txt"
+)
+
+tag <- "<!-- Generated by Post 11 -->"
+
+guide <- c(
+
+  tag,
+
+  "# Blog Post 11 — Which Treasury Yield Moves More When the Fed Tightens?",
+
+  "",
+
+  "This [Quarto source](index.qmd) contains the entire analysis, including this guide.",
+
+  "The main comparison is the change in the ten-year minus two-year yield spread three months after a 25 bp policy shock.",
+
+  "",
+
+  "## Data",
+
+  "",
+
+  paste0(
+    "- [",
+    ids,
+    "](https://fred.stlouisfed.org/series/",
+    ids,
+    ")"
+  ),
+
+  "",
+
+  "The first render needs internet access and saves 277 monthly observations in `fred11.csv`. No API key is required. December 1984 supplies the first inflation calculation. The model covers January 1985 through December 2007.",
+
+  "Keep the CSV beside the source to reproduce this vintage offline. To refresh it, move it aside and render again. FRED revisions can change results.",
+
+  "",
+
+  "## Reproduce",
+
+  "",
+
+  "Tested with R 4.4.2, ggplot2 4.0.2, knitr 1.51 and rmarkdown 2.30. See `session11.txt` for the current environment.",
+
+  "",
+
+  "Install Quarto and R. In the R Console, run",
+
+  "",
+
+  "```r",
+
+  'install.packages(c("knitr", "rmarkdown", "ggplot2"))',
+
+  "```",
+
+  "",
+
+  "In RStudio, open `index.qmd` and click **Render**. Alternatively, run this from the website repository root.",
+
+  "",
+
+  "```sh",
+
+  "quarto render blog/posts/post11/index.qmd",
+
+  "```",
+
+  "",
+
+  "## Model specification",
+
+  "",
+
+  "The matrix-normal prior centers first own lags at 0.9 except for inflation, centered at zero. Other coefficients center on zero. The inverse-Wishart prior has 7 degrees of freedom and mean diag(s^2).",
+
+  "",
+
+  "The VAR has an intercept and three lags. Four Gibbs chains use seeds 6401 through 6404. Each discards 500 draws and retains 2,000.",
+
+  "",
+
+  "The main identification orders unemployment, monthly inflation, the effective federal funds rate, the two-year Treasury yield and the ten-year Treasury yield. The alternative identification places monetary policy last.",
+
+  "",
+
+  "Both specifications normalize the monetary policy shock to a 25 basis point increase in the effective federal funds rate on impact.",
+
+  "",
+
+  "Diagnostics cover all retained draws. R-hat uses rank-normalized and folded split chains. ESS uses nonoverlapping batches of 50, capped at the draw count. Responses condition on a companion matrix with all eigenvalues inside the unit circle.",
+
+  "",
+
+  "## Check the results",
+
+  "",
+
+  sprintf(
+    "- %d fitted months. %d of %d draws are stable.",
+    n,
+    sum(stable),
+    length(stable)
+  ),
+
+  sprintf(
+    "- Maximum R-hat %.4f. Minimum approximate ESS %d.",
+    worst,
+    fewest
+  ),
+
+  sprintf(
+    "- Month 3 median responses in bp. Two-year %s, ten-year %s.",
+    mid(4,3),
+    mid(5,3)
+  ),
+
+  sprintf(
+    "- Main spread %s bp. Policy last %s bp.",
+    cell(6,3),
+    cell(7,3)
+  ),
+
+  "",
+
+  "## Files beside the source",
+
+  "",
+
+  "- `index.qmd` contains the complete article and estimation code.",
+
+  "- `fred11.csv` contains the official FRED data snapshot.",
+
+  "- `diagnostics11.csv` lists parameter and response diagnostics.",
+
+  "- `responses11.csv` gives monthly 5th, 50th and 95th percentiles in bp and the posterior fraction below zero. The last series changes the timing assumption.",
+
+  "- `chains11.png` and `responses11.png` reproduce the two figures.",
+
+  "- `session11.txt` records R and package versions.",
+
+  "",
+
+  "For this website the rendered page is `docs/blog/posts/post11/index.html`.",
+
+  "",
+
+  "Keep the source, README, snapshot and outputs together when committing. Edit this guide in the source chunk to retain changes."
+)
+
+# Preserve an existing manually written README
+if (
+  !file.exists("README.md") ||
+  identical(readLines("README.md", n = 1), tag)
+) {
+
+  writeLines(guide, "README.md")
+
+} else {
+
+  writeLines(guide, "README-post11.md")
+}
+```
